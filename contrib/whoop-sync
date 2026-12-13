@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# whoop-sync: wrapper around NOOP's linux-capture whoop_sync.py for one paired WHOOP 4.0 strap.
+#
+#   whoop-sync [sync|battery|live [--minutes N]|realtime|status|decode|export|label|devices] [extra whoop_sync.py args...]
+#   whoop-sync push              (spoke) send frames/labels not yet pushed to WHOOP_PUSH_HOST
+#   whoop-sync ingest <file|->   (hub)   merge a push batch into this machine's store, then decode
+#
+# Config (not in git): ~/.config/whoop-poc/env, sourced if present. Keys:
+#   WHOOP_ADDRESS       strap BLE MAC (required for sync/realtime/status)
+#   WHOOP_CAPTURE_DIR   NOOP linux-capture dir   (default ~/src/noop/tools/linux-capture)
+#   WHOOP_DB            store, relative to WHOOP_CAPTURE_DIR or absolute (default captures/whoop.db)
+#   WHOOP_SYNC_BUDGET_MIN           minutes one `sync` may drain when the strap battery is at or below
+#                                   WHOOP_SYNC_HIGH_BATT_PCT, or could not be read (default 30).
+#   WHOOP_SYNC_BUDGET_HIGH_BATT_MIN minutes one `sync` may drain when the strap battery is above
+#                                   WHOOP_SYNC_HIGH_BATT_PCT (default 240).
+#   WHOOP_SYNC_HIGH_BATT_PCT        battery threshold, percent (default 75). Strictly above = long budget.
+#                       The wrapper enforces the budget itself: a watchdog sends SIGTERM to the drain,
+#                       which makes NOOP stop, commit and decode (NOOP's own --max deadline is only
+#                       checked between BLE sessions, so one long session used to run until systemd's
+#                       TimeoutStartSec killed it). The unit's TimeoutStartSec is only an outer guard
+#                       and must stay above the longest budget plus a few minutes of overhead.
+#   WHOOP_SYNC_MAX      legacy seconds cap. Used only when set: it replaces WHOOP_SYNC_BUDGET_MIN.
+#   WHOOP_DECODE        NOOP whoop-decode binary (feat_* tables are decoded after each drain)
+#   WHOOP_PUSH_HOST     hub to push this machine's drains to (ssh host). Unset = `push` does nothing.
+#                       Set it on a spoke only; the hub (whose store everything reads) leaves it unset.
+#   WHOOP_PUSH_CMD      command that runs `whoop-sync ingest -` on the hub, batch on stdin
+#                       (default: ssh -o BatchMode=yes -o ConnectTimeout=10 "$WHOOP_PUSH_HOST")
+#   WHOOP_PUSH_BATCH    frames per push batch (default 200000)
+#
+# Resume: NOOP commits every chunk (fsync) before acking it to the strap, and the strap only trims
+# acked chunks. A drain that stops early (--max, SIGTERM, BLE drop, strap gone) loses nothing.
+# The next run picks up from the strap's cursor. Each `sync` attempt is recorded in
+# $XDG_STATE_HOME/whoop-poc/sync.json (outcome + time) so readers can tell "no new data" from "sync failing".
+# Battery: before each drain, whoop_battery.py (under the lock) sends WHOOP's GET_BATTERY_LEVEL and
+# writes battery.json, so the reading lands in seconds even if the drain then runs long or is cut off. The standard BLE Battery Service read a flat 100%, so it is
+# only kept there as `bas_pct` for comparison. `whoop-sync battery` runs the same probe by hand.
+# Push: a drain ACKs chunks and the strap then deletes them, so whatever a spoke drains exists only in
+# the spoke's store. `push` (run by the unit after every sync) copies rows with id above the watermark in
+# $XDG_STATE_HOME/whoop-poc/push.json into a batch file (whoop_push.py export, read-only on the store)
+# and pipes it to `whoop-sync ingest -` on the hub. The watermark advances only when the hub exits 0.
+# When the hub is unreachable, push logs one line and exits 0: the local store is the queue and the
+# next run sends the backlog. Local data is never deleted. `ingest` waits up to 600 s for the strap lock,
+# inserts the batch in one transaction (devices matched by address, frames deduplicated on
+# UNIQUE(device_id, hex)), then runs `whoop_sync.py decode` for each device in the batch.
+set -euo pipefail
+umask 077   # state files (sync log, sync.json) are owner-only
+CONF=${XDG_CONFIG_HOME:-$HOME/.config}/whoop-poc/env
+# shellcheck disable=SC1090
+[ -f "$CONF" ] && . "$CONF"
+DIR=${WHOOP_CAPTURE_DIR:-$HOME/src/noop/tools/linux-capture}
+DB=${WHOOP_DB:-captures/whoop.db}
+# Drain budget (minutes). WHOOP_SYNC_MAX (seconds, legacy) overrides the normal budget when set.
+BUDGET_MIN=${WHOOP_SYNC_BUDGET_MIN:-30}
+HIGH_BUDGET_MIN=${WHOOP_SYNC_BUDGET_HIGH_BATT_MIN:-240}
+HIGH_BATT_PCT=${WHOOP_SYNC_HIGH_BATT_PCT:-75}
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/whoop-poc
+HERE=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")   # contrib/ (whoop_battery.py lives next to us)
+LOCK=${XDG_RUNTIME_DIR:-/tmp}/whoop-sync.lock
+export WHOOP_DECODE=${WHOOP_DECODE:-$HOME/src/noop/Packages/WhoopProtocol/.build/release/whoop-decode}
+
+need_addr() { [ -n "${WHOOP_ADDRESS:-}" ] || { echo "whoop-sync: set WHOOP_ADDRESS in $CONF" >&2; exit 2; }; }
+
+cmd=${1:-sync}; shift || true
+# ingest's batch path is resolved before we cd into the capture dir
+if [ "$cmd" = ingest ] && [ -n "${1:-}" ] && [ "$1" != - ]; then set -- "$(readlink -f "$1")"; fi
+cd "$DIR"
+py=(.venv/bin/python whoop_sync.py)
+
+# Write sync.json atomically: {"attempt_unix", "finished_unix", "outcome", "exit", "frames_stored"}
+record() {  # record <outcome> <exit> <frames> <started>
+  mkdir -p "$STATE"
+  printf '{"schema":1,"attempt_unix":%s,"finished_unix":%s,"outcome":"%s","exit":%s,"frames_stored":%s}\n' \
+    "$4" "$(date +%s)" "$1" "$2" "$3" > "$STATE/sync.json.tmp"
+  mv -f "$STATE/sync.json.tmp" "$STATE/sync.json"
+}
+
+is_pos_number() { [[ "${1:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v v="$1" 'BEGIN{exit !(v>0)}'; }
+
+# choose_budget <started_unix>
+# Sets BUDGET_SEC and prints one log line saying which battery reading and budget were chosen.
+# Only a battery.json written by THIS attempt (unix >= started) counts; an older file is stale.
+choose_budget() {
+  local started=$1 normal_min high_min thr batt chosen reason
+  normal_min=$BUDGET_MIN
+  if [ -n "${WHOOP_SYNC_MAX:-}" ]; then
+    if is_pos_number "$WHOOP_SYNC_MAX"; then
+      normal_min=$(awk -v s="$WHOOP_SYNC_MAX" 'BEGIN{printf "%g", s/60}')
+    else
+      echo "budget: ignoring invalid WHOOP_SYNC_MAX='$WHOOP_SYNC_MAX'"
+    fi
+  fi
+  is_pos_number "$normal_min" || { echo "budget: ignoring invalid WHOOP_SYNC_BUDGET_MIN='$normal_min'; using 30"; normal_min=30; }
+  high_min=$HIGH_BUDGET_MIN
+  is_pos_number "$high_min" || { echo "budget: ignoring invalid WHOOP_SYNC_BUDGET_HIGH_BATT_MIN='$high_min'; using 240"; high_min=240; }
+  thr=$HIGH_BATT_PCT
+  [[ "$thr" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "budget: ignoring invalid WHOOP_SYNC_HIGH_BATT_PCT='$thr'; using 75"; thr=75; }
+
+  batt=$(python3 - "$STATE/battery.json" "$started" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+    if int(d.get("unix", 0)) < int(sys.argv[2]) - 5:
+        sys.exit(0)
+    print(float(d.get("pct_exact", d.get("pct"))))
+except Exception:
+    pass
+PY
+)
+  if [ -n "$batt" ] && awk -v b="$batt" -v t="$thr" 'BEGIN{exit !(b>t)}'; then
+    chosen=$high_min; reason="battery ${batt}% > ${thr}%"
+  elif [ -n "$batt" ]; then
+    chosen=$normal_min; reason="battery ${batt}% <= ${thr}%"
+  else
+    chosen=$normal_min; reason="battery unreadable"
+  fi
+  BUDGET_SEC=$(awk -v m="$chosen" 'BEGIN{printf "%d", m*60+0.5}')
+  echo "budget: ${reason} -> ${chosen} min (${BUDGET_SEC} s)"
+}
+
+battery_probe() {
+  timeout 90 .venv/bin/python "$HERE/whoop_battery.py" --address "$WHOOP_ADDRESS" --out "$STATE/battery.json" "$@"
+}
+
+exec 9>"$LOCK"   # only one BLE session with the strap at a time
+case "$cmd" in
+  status) need_addr; exec "${py[@]}" status --db "$DB" --address "$WHOOP_ADDRESS" "$@" ;;
+  realtime)
+    need_addr
+    flock -n 9 || { echo "whoop-sync: another session holds the strap; skipping"; exit 0; }
+    exec "${py[@]}" realtime --model whoop4 --address "$WHOOP_ADDRESS" --subject me --db "$DB" "$@" ;;
+  sync)
+    need_addr
+    flock -n 9 || { echo "whoop-sync: another session holds the strap; skipping"; exit 0; }
+    started=$(date +%s)
+    mkdir -p "$STATE"
+    log="$STATE/last-sync.log"
+    : > "$log"
+    # Quick battery read first (one short connection, 1 acquire try); if the strap isn't reachable the
+    # drain's own acquire below still retries, so this never costs a sync.
+    # Stop requests (systemd stop/timeout sends SIGTERM to the whole cgroup; Ctrl+C sends SIGINT to the
+    # process group) must not kill this wrapper or the log tee: python handles them itself by stopping,
+    # committing and decoding, and needs its stdout alive to finish. We then still record the outcome.
+    # (A trapped signal is reset to default in children, so python and the probe still receive it.)
+    trap 'echo "whoop-sync: stop requested; letting the drain save + decode"' TERM INT
+    logtee() { ( trap '' TERM INT; exec tee -a "$log" ); }
+    battery_probe --tries 1 2>&1 | logtee || true
+    # Budget for this drain, from the battery reading just taken (stale/missing -> normal budget).
+    # Mid-drain battery re-checks are deliberately not done: the drain holds the strap's BLE link, and a
+    # second connection to read the battery can drop it (the 9:12 PM battery GATT "unlikely error" shows
+    # how fragile that link is). The battery is re-read before every run, so a dropping battery shortens
+    # the next run instead.
+    choose_budget "$started" > "$log.budget" 2>&1   # not a pipe: BUDGET_SEC must be set in this shell
+    cat "$log.budget" | logtee
+    rm -f "$log.budget"
+    set +e
+    # Run the drain in the background (output through the log tee) so a watchdog can SIGTERM it at the
+    # budget. SIGTERM makes NOOP stop, commit and decode, exactly like a systemd stop.
+    "${py[@]}" sync --model whoop4 --address "$WHOOP_ADDRESS" --subject me --db "$DB" --max "$BUDGET_SEC" "$@" > >(logtee) 2>&1 &
+    drain_pid=$!
+    (
+      trap 'exit 0' TERM
+      end=$(( $(date +%s) + BUDGET_SEC ))
+      while kill -0 "$drain_pid" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$end" ]; then
+          echo "budget: ${BUDGET_SEC} s reached; asking the drain to stop, save and decode" | logtee
+          kill -TERM "$drain_pid" 2>/dev/null || true
+          exit 0
+        fi
+        sleep 5 & wait $!
+      done
+    ) &
+    watchdog_pid=$!
+    wait "$drain_pid"; rc=$?
+    # wait is interrupted by a trapped TERM/INT (systemd stop); keep waiting until the drain has saved.
+    while kill -0 "$drain_pid" 2>/dev/null; do wait "$drain_pid"; rc=$?; done
+    kill -TERM "$watchdog_pid" 2>/dev/null || true
+    wait "$watchdog_pid" 2>/dev/null
+    set -e
+    frames=$(sed -n 's/^stored this run: \([0-9]*\) frames.*/\1/p' "$log" | tail -1)
+    if grep -q 'could not find the strap advertising' "$log"; then outcome=not_advertising
+    elif grep -q 'drained to completion: yes' "$log"; then outcome=complete
+    elif grep -q 'drained to completion: no' "$log"; then outcome=partial
+    elif [ "$rc" -ne 0 ]; then outcome=error
+    else outcome=unknown; fi
+    record "$outcome" "$rc" "${frames:-0}" "$started"
+    exit "$rc" ;;
+  live)
+    # Live HR for a limited time (default 30 min, SIGUSR1 adds 10; costs strap battery). Waits briefly for the lock so a
+    # drain that was just asked to stop can save + decode first. Holds the lock while live: timer syncs skip.
+    need_addr
+    flock -w 45 9 || { echo "whoop-sync: strap busy (a sync is running); try again shortly"; exit 1; }
+    mkdir -p "$STATE"
+    exec .venv/bin/python "$HERE/whoop_live.py" --address "$WHOOP_ADDRESS" --out "$STATE/live.json" "$@" ;;
+  budget)
+    # Dry run: print the budget a sync would choose from the current battery.json (no BLE, no lock).
+    # Optional arg: the attempt start (unix) a reading must be newer than; default now.
+    choose_budget "${1:-$(date +%s)}" ;;
+  battery)
+    need_addr
+    flock -n 9 || { echo "whoop-sync: a sync holds the strap; the battery is read when it finishes"; exit 0; }
+    mkdir -p "$STATE"
+    battery_probe "$@" ;;
+  push)
+    [ -n "${WHOOP_PUSH_HOST:-}" ] || exit 0
+    mkdir -p "$STATE"
+    exec 8>"$STATE/push.lock"
+    flock -n 8 || { echo "whoop-sync push: another push is running; skipping"; exit 0; }
+    wm="$STATE/push.json"
+    frame_wm=$(sed -n 's/.*"frame_id":\([0-9]*\).*/\1/p' "$wm" 2>/dev/null || true)
+    label_wm=$(sed -n 's/.*"label_id":\([0-9]*\).*/\1/p' "$wm" 2>/dev/null || true)
+    frame_wm=${frame_wm:-0} label_wm=${label_wm:-0}
+    limit=${WHOOP_PUSH_BATCH:-200000}
+    push_cmd=${WHOOP_PUSH_CMD:-ssh -o BatchMode=yes -o ConnectTimeout=10 "$WHOOP_PUSH_HOST"}
+    batch=$(mktemp "${TMPDIR:-/tmp}/whoop-push.XXXXXX.db")
+    trap 'rm -f "$batch"' EXIT
+    sent=0
+    while :; do
+      read -r nf nl max_frame max_label < <(.venv/bin/python "$HERE/whoop_push.py" export --db "$DB" \
+        --out "$batch" --after-frame "$frame_wm" --after-label "$label_wm" --limit "$limit")
+      [ "$nf" -gt 0 ] || [ "$nl" -gt 0 ] || break
+      if ! eval "$push_cmd whoop-sync ingest -" < "$batch"; then
+        echo "whoop-sync push: ingest on $WHOOP_PUSH_HOST failed or host unreachable; $nf frames stay queued (watermark $frame_wm)"
+        exit 0
+      fi
+      frame_wm=$max_frame label_wm=$max_label sent=$((sent + nf))
+      printf '{"schema":1,"frame_id":%s,"label_id":%s,"pushed_unix":%s}\n' "$frame_wm" "$label_wm" "$(date +%s)" > "$wm.tmp"
+      mv -f "$wm.tmp" "$wm"
+      [ "$nf" -ge "$limit" ] || break
+    done
+    echo "whoop-sync push: sent $sent frames to $WHOOP_PUSH_HOST (watermark frame $frame_wm, label $label_wm)" ;;
+  ingest)
+    src=${1:?usage: whoop-sync ingest <file|->}
+    if [ "$src" = - ]; then
+      batch=$(mktemp "${TMPDIR:-/tmp}/whoop-ingest.XXXXXX.db")
+      trap 'rm -f "$batch"' EXIT
+      cat > "$batch"
+    else
+      batch=$src
+    fi
+    flock -w 600 9 || { echo "whoop-sync ingest: strap lock busy for 600 s; the spoke will retry" >&2; exit 75; }
+    .venv/bin/python "$HERE/whoop_push.py" ingest --db "$DB" --batch "$batch"
+    # Frames are committed; a decode failure is reported but does not fail the ingest (the spoke
+    # would only resend the same batch). The next sync's decode picks up from its cursor.
+    while read -r addr; do
+      "${py[@]}" decode --db "$DB" --address "$addr" || echo "whoop-sync ingest: decode failed for $addr" >&2
+    done < <(.venv/bin/python "$HERE/whoop_push.py" addresses --batch "$batch") ;;
+  *) exec "${py[@]}" "$cmd" "$@" ;;
+esac

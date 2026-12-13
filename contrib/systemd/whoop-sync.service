@@ -1,0 +1,25 @@
+[Unit]
+Description=Drain WHOOP 4.0 history into the NOOP store (whoop.db)
+After=bluetooth.target
+
+[Service]
+Type=oneshot
+# whoop-sync stops itself at its battery-aware budget: WHOOP_SYNC_BUDGET_MIN (default 30 min), or
+# WHOOP_SYNC_BUDGET_HIGH_BATT_MIN (default 240 min) when the strap battery is above
+# WHOOP_SYNC_HIGH_BATT_PCT (default 75). Clock check, strap acquire, battery probe and the decode
+# step add a few minutes on top. TimeoutStartSec is only an outer safety guard, set above the
+# longest budget (240 min) plus that overhead. A partial drain is fine: chunks are committed before
+# they are acked, so the next timer run resumes from the strap's cursor.
+ExecStart=%h/.local/bin/whoop-sync sync
+# On a spoke, send what this drain stored to the hub's store (no-op unless WHOOP_PUSH_HOST is set).
+ExecStopPost=-%h/.local/bin/whoop-sync push
+# Re-derive resting and max HR for the HR zones, at most every 20 h (hub only: no-op on a spoke).
+ExecStopPost=-%h/.local/bin/whoop-poc zones --refresh --stale-hours 20
+# Refresh the Coach-readable snapshot after every attempt, even when the drain failed (- = ignore errors;
+# hub only: no-op on a spoke, as is the webhook below).
+ExecStopPost=-%h/.local/bin/whoop-poc json --out %S/whoop-poc/coach.json
+# Then POST newly detected likely workouts to Coach (no-op unless WHOOP_COACH_WEBHOOK_URL and _AUTH are set).
+ExecStopPost=-%h/.local/bin/whoop-poc webhook
+TimeoutStartSec=255min
+TimeoutStopSec=3min
+Nice=10
