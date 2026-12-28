@@ -77,6 +77,22 @@ non-interactive `PATH`. If it doesn't, put it there from the push command, e.g.
 (`whoop-sync battery` does it by hand) into `~/.local/state/whoop-poc/battery.json`. The standard BLE
 Battery Service reports a flat 100% on this strap and is ignored.
 
+**Low battery notification:** after every sync attempt the unit runs `whoop-poc battery-alert`, which reads
+that `battery.json` (no extra BLE traffic) and sends a desktop notification with `notify-send` when the
+strap is at or below `WHOOP_BATTERY_LOW_PCT` (default 20), and a second one with critical urgency at or
+below `WHOOP_BATTERY_CRITICAL_PCT` (default 10). Each level notifies once: the level last notified is kept
+in `~/.local/state/whoop-poc/battery-alert.json`, and it re-arms only when the battery climbs more than 5
+points above that level's threshold (above 25% for low, 15% for critical with the defaults). A missing,
+invalid or stale reading (over 2 h old) never notifies. Set the keys in `~/.config/whoop-poc/env`:
+
+```bash
+WHOOP_BATTERY_LOW_PCT=25          # 0 or off: no battery notifications at all
+WHOOP_BATTERY_CRITICAL_PCT=off    # 0 or off: low notification only
+```
+
+`whoop-poc battery-alert --dry-run` prints what it would do from the current reading; `--test` sends one
+sample notification. It runs on every machine that syncs (a spoke included), since `battery.json` is local to it.
+
 **Live HR** (`l` in the TUI, or `whoop-sync live --minutes N`): arms only WHOOP's realtime-HR toggle and
 reads bpm from the strap's REALTIME_DATA frames. The standard BLE Heart Rate characteristic is silent on
 this strap because its HR-broadcast profile is off. NOOP's full realtime stream (R-R + raw IMU) is used only

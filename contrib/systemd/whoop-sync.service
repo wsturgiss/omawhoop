@@ -13,6 +13,9 @@ Type=oneshot
 ExecStart=%h/.local/bin/whoop-sync sync
 # On a spoke, send what this drain stored to the hub's store (no-op unless WHOOP_PUSH_HOST is set).
 ExecStopPost=-%h/.local/bin/whoop-sync push
+# Desktop notification when the battery.json this attempt wrote is low (once per level; see README).
+# Runs on every machine that syncs, spoke included: battery.json is local to it.
+ExecStopPost=-%h/.local/bin/whoop-poc battery-alert
 # Re-derive resting and max HR for the HR zones, at most every 20 h (hub only: no-op on a spoke).
 ExecStopPost=-%h/.local/bin/whoop-poc zones --refresh --stale-hours 20
 # Refresh the Coach-readable snapshot after every attempt, even when the drain failed (- = ignore errors;
